@@ -4,15 +4,90 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Art Pi</title>
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./dashboard.css" />
   </head>
   <body>
-    <iframe
-      id="frame"
-      title="Art Pi display"
-      allow="autoplay; fullscreen; accelerometer; gyroscope"
-      allowfullscreen
-    ></iframe>
-    <script src="./cycler.js"></script>
+    <div id="photos" aria-hidden="true">
+      <img id="photo-a" alt="" />
+      <img id="photo-b" alt="" />
+      <div id="photo-dim"></div>
+    </div>
+    <canvas id="glow" aria-hidden="true"></canvas>
+    <main class="board">
+      <section class="clock">
+        <p id="date"></p>
+        <p id="time">
+          <span id="time-hour"></span><span class="colon">:</span><span id="time-minute"></span><span class="colon">:</span><span id="time-second"></span><span id="time-period"></span>
+        </p>
+      </section>
+      <section class="place">
+        <p id="where">Palm Bay, FL</p>
+        <p id="temp"></p>
+      </section>
+      <section class="btc">
+        <p class="btc-label">BTC 24H</p>
+        <p id="price"></p>
+        <p id="change"></p>
+      </section>
+      <section class="details">
+        <div class="sun-times">
+          <p class="fact"><span>Sunrise</span><strong id="sunrise"></strong></p>
+          <p class="fact"><span>Sunset</span><strong id="sunset"></strong></p>
+        </div>
+        <div class="moon">
+          <svg id="moon-icon" viewBox="0 0 100 100" aria-hidden="true">
+            <circle cx="50" cy="50" r="46" fill="#000" fill-opacity="0.32" />
+            <path id="moon-shape" fill="#fff" />
+          </svg>
+          <p class="fact">
+            <span>Full moon</span>
+            <strong id="full-moon"></strong>
+            <span id="full-moon-wait" class="moon-wait"></span>
+          </p>
+        </div>
+        <p class="fact weather">
+          <span id="conditions"></span>
+          <svg id="weather-icon" viewBox="0 0 80 80" aria-hidden="true">
+            <defs>
+              <g id="cloud-body" fill="#fff">
+                <circle cx="28" cy="34" r="16" />
+                <circle cx="46" cy="28" r="18" />
+                <circle cx="60" cy="36" r="12" />
+                <rect x="18" y="32" width="48" height="18" rx="9" />
+              </g>
+            </defs>
+            <g data-kind="sun" hidden>
+              <circle cx="40" cy="40" r="14" fill="#fff" />
+              <g stroke="#fff" stroke-width="6" stroke-linecap="round">
+                <path d="M40 4v12M40 64v12M4 40h12M64 40h12" />
+                <path d="M14 14l8 8M58 58l8 8M14 66l8-8M58 22l8-8" />
+              </g>
+            </g>
+            <g data-kind="cloud" hidden transform="translate(0 8)">
+              <use href="#cloud-body" />
+            </g>
+            <g data-kind="rain" hidden>
+              <use href="#cloud-body" />
+              <g stroke="#fff" stroke-width="5" stroke-linecap="round">
+                <path d="M26 58v16M40 62v16M54 58v16" />
+              </g>
+            </g>
+            <g data-kind="snow" hidden>
+              <use href="#cloud-body" />
+              <g stroke="#fff" stroke-width="3.5" stroke-linecap="round">
+                <path d="M24 58v12M18 64h12M20 60l8 8M28 60l-8 8" />
+                <path d="M40 60v12M34 66h12M36 62l8 8M44 62l-8 8" />
+                <path d="M56 58v12M50 64h12M52 60l8 8M60 60l-8 8" />
+              </g>
+            </g>
+            <g data-kind="lightning" hidden>
+              <use href="#cloud-body" />
+              <path fill="#fff" d="M46 46H30l10 14H28l22 20-8-18h14z" />
+            </g>
+          </svg>
+        </p>
+      </section>
+    </main>
+    <script src="./dashboard.js"></script>
   </body>
 </html>

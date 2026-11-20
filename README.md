@@ -34,7 +34,7 @@ To show that local preview on the Pi without deploying, pipe it over SSH:
 npm run pi:dev
 ```
 
-That starts `serve` on port 4173 (or reuses it), reverse-tunnels the port to the Pi, and points Chromium at `http://127.0.0.1:4173`. Leave the session open. Playlist edits show up on the next cycle; `cycler.js` / `index.html` changes need a restart (`Ctrl+C`, then `npm run pi:dev` again). When you are done:
+That starts one dev server on `http://127.0.0.1:4173` and opens it on this PC. The same port is reverse-tunneled to the Pi, and Chromium there loads `http://127.0.0.1:4173`. Leave the session open. Saving `index.html`, CSS, or JS reloads both browsers. `npm run pi:kiosk` is separate and points the display back at GitHub Pages. When you are done:
 
 ```bash
 npm run pi:kiosk

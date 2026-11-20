@@ -1,0 +1,115 @@
+/* Saved Bitcoin page. Not loaded by index.html. */
+
+@font-face {
+  font-family: Inter;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/InterVariable.woff2") format("woff2");
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: black;
+  color: white;
+  cursor: none;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+body {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: clamp(20px, 3vh, 40px) clamp(24px, 3.5vw, 48px) clamp(16px, 2.5vh, 28px);
+}
+
+.top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.label,
+#clock {
+  margin: 0;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: clamp(16px, 1.7vw, 22px);
+  font-weight: 500;
+}
+
+#clock {
+  font-variant-numeric: tabular-nums;
+  color: #c6c6c6;
+  text-align: right;
+  white-space: nowrap;
+  line-height: 1.3;
+}
+
+#clock span {
+  display: block;
+}
+
+#price {
+  margin: 10px 0 0;
+  font-family: Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: clamp(56px, 8vw, 112px);
+  line-height: 0.95;
+}
+
+#change {
+  margin: 12px 0 0;
+  min-height: 1.2em;
+  font-family: Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: clamp(20px, 2.4vw, 32px);
+}
+
+#change.up {
+  color: #3dff8a;
+}
+
+#change.down {
+  color: #ff4d4d;
+}
+
+.caption {
+  margin: 8px 0 0;
+  color: #8d8d8d;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: clamp(14px, 1.5vw, 20px);
+}
+
+#chart {
+  display: block;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  margin-top: clamp(12px, 2vh, 24px);
+  overflow: visible;
+}
+
+#chart .blip {
+  fill: none;
+  stroke: white;
+  stroke-width: 1.5;
+  pointer-events: none;
+  animation: radar-blip 0.75s ease-out forwards;
+}
+
+@keyframes radar-blip {
+  from {
+    r: 4.5;
+    stroke-opacity: 0.9;
+  }
+  to {
+    r: 26;
+    stroke-opacity: 0;
+  }
+}

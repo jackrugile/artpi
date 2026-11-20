@@ -1,0 +1,271 @@
+@font-face {
+  font-family: Inter;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/InterVariable.woff2") format("woff2");
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  color: white;
+  cursor: none;
+  font-family: Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  background-color: #070b10;
+}
+
+#photos {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background: #070b10;
+  pointer-events: none;
+}
+
+#photos img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 4s linear;
+}
+
+#photos img.is-shown {
+  opacity: 1;
+}
+
+#photos img.no-fade {
+  transition: none;
+}
+
+#photo-dim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: rgba(0, 0, 0, 0.4);
+}
+
+#glow {
+  display: none;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+body {
+  box-sizing: border-box;
+  height: 100%;
+  padding: clamp(28px, 4.2vh, 44px) clamp(36px, 4.2vw, 64px) clamp(24px, 3.4vh, 36px);
+}
+
+.board {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  column-gap: clamp(24px, 4vw, 64px);
+}
+
+.clock,
+.place,
+.btc,
+.details {
+  margin: 0;
+}
+
+.clock {
+  align-self: start;
+}
+
+#date {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: clamp(20px, 2.15vw, 30px);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+#time {
+  margin: 6px 0 0;
+  font-size: clamp(42px, 5.4vw, 72px);
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  line-height: 0.95;
+}
+
+#time .colon {
+  font-weight: 400;
+  opacity: 0.5;
+}
+
+.place {
+  justify-self: end;
+  text-align: right;
+}
+
+#where {
+  margin: 0;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: clamp(20px, 2.15vw, 30px);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+#temp {
+  margin: 6px 0 0;
+  font-size: clamp(42px, 5.4vw, 72px);
+  font-weight: 620;
+  letter-spacing: -0.03em;
+  line-height: 0.95;
+}
+
+.btc {
+  grid-column: 1 / -1;
+  align-self: center;
+  text-align: center;
+}
+
+#price {
+  margin: 0;
+  font-size: clamp(92px, 12.4vw, 168px);
+  font-weight: 680;
+  letter-spacing: -0.045em;
+  line-height: 0.88;
+}
+
+#change {
+  margin: clamp(10px, 1.6vh, 18px) 0 0;
+  min-height: 1.15em;
+  font-size: clamp(32px, 4.1vw, 54px);
+  font-weight: 640;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+#change.up,
+#change.down {
+  color: #fff;
+}
+
+.details {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: end;
+  align-self: end;
+  gap: 16px;
+}
+
+.sun-times {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: clamp(20px, 3.2vw, 56px);
+}
+
+.moon {
+  justify-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+#moon-icon {
+  display: block;
+  width: clamp(56px, 9vh, 84px);
+  height: auto;
+}
+
+.moon .fact strong {
+  font-size: clamp(18px, 2vw, 28px);
+}
+
+.moon .moon-wait {
+  color: rgba(255, 255, 255, 0.9);
+  font-size: clamp(16px, 1.7vw, 24px);
+  font-weight: 560;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.fact {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#weather-icon {
+  display: block;
+  align-self: flex-end;
+  width: 1em;
+  height: 1em;
+  color: #fff;
+  font-size: clamp(39px, 4.2vw, 57px);
+  overflow: hidden;
+}
+
+#weather-icon [data-kind][hidden] {
+  display: none;
+}
+
+.sun-times .fact {
+  text-align: left;
+  align-items: flex-start;
+}
+
+.weather {
+  justify-self: end;
+  text-align: right;
+  align-items: flex-end;
+}
+
+.moon .fact {
+  text-align: center;
+  align-items: center;
+}
+
+.fact span,
+.btc-label {
+  color: rgba(255, 255, 255, 0.66);
+  font-size: clamp(14px, 1.45vw, 18px);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.btc-label {
+  margin: 0 0 4px;
+}
+
+.sun-times strong .colon {
+  color: inherit;
+  font-size: inherit;
+  font-weight: 400;
+  line-height: inherit;
+  letter-spacing: inherit;
+  text-transform: none;
+  vertical-align: baseline;
+  opacity: 0.5;
+}
+
+.fact strong {
+  font-size: clamp(26px, 2.8vw, 38px);
+  font-weight: 620;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}

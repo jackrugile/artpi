@@ -29,8 +29,11 @@ jobs:
 
       - name: Stage static site
         run: |
-          mkdir _site
-          cp index.html styles.css cycler.js playlist.json _site/
+          mkdir -p _site/fonts
+          cp index.html dashboard.css dashboard.js _site/
+          cp bitcoin.html bitcoin.css price.js _site/
+          cp cycler.html cycler.css cycler.js playlist.json _site/
+          cp fonts/InterVariable.woff2 fonts/LICENSE.txt _site/fonts/
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

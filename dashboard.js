@@ -1,0 +1,907 @@
+const TICKER_URL = "https://api.exchange.coinbase.com/products/BTC-USD/ticker";
+const STATS_URL = "https://api.exchange.coinbase.com/products/BTC-USD/stats";
+const WEATHER_URL =
+  "https://api.open-meteo.com/v1/forecast?latitude=28.03&longitude=-80.59&current=temperature_2m,weather_code&daily=sunrise,sunset&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=1";
+
+// Coinbase public REST allows 10 requests/second per IP. The PC and the Pi
+// share that budget. Each browser polls the ticker every 250ms (8/s together).
+// The 24-hour open is one stats request every 10 seconds (0.2/s together).
+const TICK_MS = 250;
+const STATS_MS = 10_000;
+const TICK_BACKOFF_MAX_MS = 10_000;
+const STATS_BACKOFF_MAX_MS = 5 * 60_000;
+
+// Open-Meteo's current block steps every 15 minutes, and the free tier is
+// fine with far more than this. Ten minutes stays well under the limit.
+const WEATHER_MS = 10 * 60_000;
+const WEATHER_BACKOFF_MAX_MS = 30 * 60_000;
+
+const CONDITION_WORD = {
+  sun: "Clear",
+  cloud: "Cloudy",
+  rain: "Rain",
+  snow: "Snow",
+  lightning: "Storm",
+};
+
+const dateEl = document.getElementById("date");
+const hourEl = document.getElementById("time-hour");
+const minuteEl = document.getElementById("time-minute");
+const secondEl = document.getElementById("time-second");
+const periodEl = document.getElementById("time-period");
+const tempEl = document.getElementById("temp");
+const conditionsEl = document.getElementById("conditions");
+const iconEl = document.getElementById("weather-icon");
+const priceEl = document.getElementById("price");
+const changeEl = document.getElementById("change");
+const sunriseEl = document.getElementById("sunrise");
+const sunsetEl = document.getElementById("sunset");
+const moonShape = document.getElementById("moon-shape");
+const fullMoonEl = document.getElementById("full-moon");
+const fullMoonWaitEl = document.getElementById("full-moon-wait");
+
+const dateFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+const timeFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hour: "numeric",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+const fullMoonFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+});
+
+const easternDay = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function paintClock() {
+  const now = new Date();
+  dateEl.textContent = dateFormat.format(now);
+  const parts = timeFormat.formatToParts(now);
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.type === "hour") {
+      hourEl.textContent = part.value;
+    } else if (part.type === "minute") {
+      minuteEl.textContent = part.value;
+    } else if (part.type === "second") {
+      secondEl.textContent = part.value;
+    } else if (part.type === "dayPeriod") {
+      periodEl.textContent = ` ${part.value}`;
+    }
+  }
+  const delay = 1000 - (Date.now() % 1000);
+  window.setTimeout(paintClock, delay);
+}
+
+paintClock();
+
+let tickDelay = TICK_MS;
+let statsDelay = STATS_MS;
+let weatherDelay = WEATHER_MS;
+let latest = null;
+let open = null;
+
+function nextDelay(current, floor, ceiling, response) {
+  const retryAfter = Number(response && response.headers.get("retry-after"));
+  if (response && response.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(Math.max(retryAfter * 1000, current * 2), ceiling);
+  }
+  return Math.min(Math.max(current * 2, floor * 2), ceiling);
+}
+
+function formatThousands(amount) {
+  const truncated = Math.trunc(amount / 100) / 10;
+  return `$${truncated.toFixed(1)}K`;
+}
+
+function renderChange() {
+  if (latest == null || open == null || open === 0) {
+    changeEl.textContent = "";
+    changeEl.className = "";
+    return;
+  }
+  const delta = latest - open;
+  const percent = Math.abs(delta / open);
+  const text = `${(Math.round(percent * 1000) / 10).toFixed(1)}%`;
+  if (delta > 0) {
+    changeEl.textContent = `↑ ${text}`;
+    changeEl.className = "up";
+  } else if (delta < 0) {
+    changeEl.textContent = `↓ ${text}`;
+    changeEl.className = "down";
+  } else {
+    changeEl.textContent = text;
+    changeEl.className = "";
+  }
+}
+
+function iconKind(code) {
+  if (code === 0 || code === 1) {
+    return "sun";
+  }
+  if (code === 95 || code === 96 || code === 99) {
+    return "lightning";
+  }
+  if (code === 71 || code === 73 || code === 75 || code === 77 || code === 85 || code === 86) {
+    return "snow";
+  }
+  if ((code >= 51 && code <= 67) || code === 80 || code === 81 || code === 82) {
+    return "rain";
+  }
+  return "cloud";
+}
+
+function showIcon(kind) {
+  for (const group of iconEl.querySelectorAll("[data-kind]")) {
+    const on = group.getAttribute("data-kind") === kind;
+    group.toggleAttribute("hidden", !on);
+    group.style.display = on ? "inline" : "none";
+  }
+}
+
+function formatSun(value) {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(String(value));
+  if (!match) {
+    return "";
+  }
+  let hour = Number(match[2]);
+  const suffix = hour >= 12 ? "PM" : "AM";
+  hour = hour % 12 || 12;
+  return `${hour}:${match[3]} ${suffix}`;
+}
+
+function paintSun(el, value) {
+  const text = formatSun(value);
+  const parts = text.split(":");
+  if (parts.length !== 2) {
+    el.textContent = text;
+    return;
+  }
+  const colon = document.createElement("span");
+  colon.className = "colon";
+  colon.textContent = ":";
+  el.replaceChildren(parts[0], colon, parts[1]);
+}
+
+async function tick() {
+  let response = null;
+  try {
+    response = await fetch(TICKER_URL, { cache: "no-store" });
+    if (!response.ok) {
+      tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
+    } else {
+      const data = await response.json();
+      const amount = Number(data.price);
+      if (!Number.isFinite(amount)) {
+        throw new Error("price");
+      }
+      latest = amount;
+      priceEl.textContent = formatThousands(amount);
+      tickDelay = TICK_MS;
+      renderChange();
+    }
+  } catch {
+    tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
+  }
+  window.setTimeout(tick, tickDelay);
+}
+
+async function loadStats() {
+  let response = null;
+  try {
+    response = await fetch(STATS_URL, { cache: "no-store" });
+    if (!response.ok) {
+      statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
+    } else {
+      const data = await response.json();
+      const amount = Number(data.open);
+      if (!Number.isFinite(amount)) {
+        throw new Error("open");
+      }
+      open = amount;
+      statsDelay = STATS_MS;
+      renderChange();
+    }
+  } catch {
+    statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
+  }
+  window.setTimeout(loadStats, statsDelay);
+}
+
+async function loadWeather() {
+  let response = null;
+  try {
+    response = await fetch(WEATHER_URL, { cache: "no-store" });
+    if (!response.ok) {
+      weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
+    } else {
+      const data = await response.json();
+      const current = data.current || {};
+      const daily = data.daily || {};
+      const temp = Number(current.temperature_2m);
+      const code = Number(current.weather_code);
+      const sunrise = Array.isArray(daily.sunrise) ? daily.sunrise[0] : "";
+      const sunset = Array.isArray(daily.sunset) ? daily.sunset[0] : "";
+      if (!Number.isFinite(temp) || !Number.isFinite(code)) {
+        throw new Error("weather");
+      }
+      const kind = iconKind(code);
+      tempEl.textContent = `${Math.round(temp)}°`;
+      conditionsEl.textContent = CONDITION_WORD[kind];
+      showIcon(kind);
+      paintSun(sunriseEl, sunrise);
+      paintSun(sunsetEl, sunset);
+      weatherDelay = WEATHER_MS;
+    }
+  } catch {
+    weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
+  }
+  window.setTimeout(loadWeather, weatherDelay);
+}
+
+tick();
+loadStats();
+loadWeather();
+
+const MOON_EPOCH = 2451550.09766;
+const MOON_MONTH = 29.530588861;
+const UNIX_JD = 2440587.5;
+
+function sinDeg(deg) {
+  return Math.sin((deg * Math.PI) / 180);
+}
+
+function deltaTMillis(year) {
+  const t = year - 2000;
+  return (62.92 + 0.32217 * t + 0.005589 * t * t) * 1000;
+}
+
+function fromJde(jde) {
+  const utc = (jde - UNIX_JD) * 86400000;
+  return new Date(utc - deltaTMillis(new Date(utc).getUTCFullYear()));
+}
+
+function lunarK(date) {
+  return (date.getTime() / 86400000 + UNIX_JD - MOON_EPOCH) / MOON_MONTH;
+}
+
+function phaseJde(k, kind) {
+  const T = k / 1236.85;
+  const T2 = T * T;
+  const T3 = T2 * T;
+  const T4 = T3 * T;
+  const jde = MOON_EPOCH + MOON_MONTH * k + 0.00015437 * T2 - 0.00000015 * T3 + 0.00000000073 * T4;
+  const E = 1 - 0.002516 * T - 0.0000074 * T2;
+  const E2 = E * E;
+  const M = 2.5534 + 29.1053567 * k - 0.0000014 * T2 - 0.00000011 * T3;
+  const Mp = 201.5643 + 385.81693528 * k + 0.0107582 * T2 + 0.00001238 * T3 - 0.000000058 * T4;
+  const F = 160.7108 + 390.67050284 * k - 0.0016118 * T2 - 0.00000227 * T3 + 0.000000011 * T4;
+  const Om = 124.7746 - 1.56375588 * k + 0.0020672 * T2 + 0.00000215 * T3;
+  const adj =
+    kind === "new"
+      ? -0.4072 * sinDeg(Mp) +
+        0.17241 * E * sinDeg(M) +
+        0.01608 * sinDeg(2 * Mp) +
+        0.01039 * sinDeg(2 * F) +
+        0.00739 * E * sinDeg(Mp - M) -
+        0.00514 * E * sinDeg(Mp + M) +
+        0.00208 * E2 * sinDeg(2 * M) -
+        0.00111 * sinDeg(Mp - 2 * F) -
+        0.00057 * sinDeg(Mp + 2 * F) +
+        0.00056 * E * sinDeg(2 * Mp + M) -
+        0.00042 * sinDeg(3 * Mp) +
+        0.00042 * E * sinDeg(M + 2 * F) +
+        0.00038 * E * sinDeg(M - 2 * F) -
+        0.00024 * E * sinDeg(2 * Mp - M) -
+        0.00017 * sinDeg(Om) -
+        0.00007 * sinDeg(Mp + 2 * M) +
+        0.00004 * sinDeg(2 * Mp - 2 * F) +
+        0.00004 * sinDeg(3 * M) +
+        0.00003 * sinDeg(Mp + M - 2 * F) +
+        0.00003 * sinDeg(2 * Mp + 2 * F) -
+        0.00003 * sinDeg(Mp + M + 2 * F) +
+        0.00003 * sinDeg(Mp - M + 2 * F) -
+        0.00002 * sinDeg(Mp - M - 2 * F) -
+        0.00002 * sinDeg(3 * Mp + M) +
+        0.00002 * sinDeg(4 * Mp)
+      : -0.40614 * sinDeg(Mp) +
+        0.17302 * E * sinDeg(M) +
+        0.01614 * sinDeg(2 * Mp) +
+        0.01043 * sinDeg(2 * F) +
+        0.00734 * E * sinDeg(Mp - M) -
+        0.00514 * E * sinDeg(Mp + M) +
+        0.00209 * E2 * sinDeg(2 * M) -
+        0.00111 * sinDeg(Mp - 2 * F) -
+        0.00057 * sinDeg(Mp + 2 * F) +
+        0.00056 * E * sinDeg(2 * Mp + M) -
+        0.00042 * sinDeg(3 * Mp) +
+        0.00042 * E * sinDeg(M + 2 * F) +
+        0.00038 * E * sinDeg(M - 2 * F) -
+        0.00024 * E * sinDeg(2 * Mp - M) -
+        0.00017 * sinDeg(Om) -
+        0.00007 * sinDeg(Mp + 2 * M) +
+        0.00004 * sinDeg(2 * Mp - 2 * F) +
+        0.00004 * sinDeg(3 * M) +
+        0.00003 * sinDeg(Mp + M - 2 * F) +
+        0.00003 * sinDeg(2 * Mp + 2 * F) -
+        0.00003 * sinDeg(Mp + M + 2 * F) +
+        0.00003 * sinDeg(Mp - M + 2 * F) -
+        0.00002 * sinDeg(Mp - M - 2 * F) -
+        0.00002 * sinDeg(3 * Mp + M) +
+        0.00002 * sinDeg(4 * Mp);
+  const extras = [
+    [299.77 + 0.107408 * k - 0.009173 * T2, 0.000325],
+    [251.88 + 0.016321 * k, 0.000165],
+    [251.83 + 26.651886 * k, 0.000164],
+    [349.42 + 36.412478 * k, 0.000126],
+    [84.66 + 18.206239 * k, 0.00011],
+    [141.74 + 53.303771 * k, 0.000062],
+    [207.14 + 2.453732 * k, 0.00006],
+    [154.84 + 7.30686 * k, 0.000056],
+    [34.52 + 27.261239 * k, 0.000047],
+    [207.19 + 0.121824 * k, 0.000042],
+    [291.34 + 1.844379 * k, 0.00004],
+    [161.72 + 24.198154 * k, 0.000037],
+    [239.56 + 25.513099 * k, 0.000035],
+    [331.55 + 3.592518 * k, 0.000023],
+  ];
+  let extra = 0;
+  for (let i = 0; i < extras.length; i += 1) {
+    extra += extras[i][1] * sinDeg(extras[i][0]);
+  }
+  return jde + adj + extra;
+}
+
+function nextFullMoon(date) {
+  const k0 = lunarK(date);
+  let k = Math.floor(k0) + 0.5;
+  let when = fromJde(phaseJde(k, "full"));
+  if (when.getTime() <= date.getTime()) {
+    k += 1;
+    when = fromJde(phaseJde(k, "full"));
+  }
+  return when;
+}
+
+function moonPhase(date) {
+  const k0 = lunarK(date);
+  let kNew = Math.floor(k0);
+  let born = fromJde(phaseJde(kNew, "new"));
+  if (born.getTime() > date.getTime()) {
+    kNew -= 1;
+    born = fromJde(phaseJde(kNew, "new"));
+  }
+  const full = fromJde(phaseJde(kNew + 0.5, "full"));
+  const next = fromJde(phaseJde(kNew + 1, "new"));
+  const t = date.getTime();
+  if (t < full.getTime()) {
+    return 0.5 * ((t - born.getTime()) / (full.getTime() - born.getTime()));
+  }
+  return 0.5 + 0.5 * ((t - full.getTime()) / (next.getTime() - full.getTime()));
+}
+
+function moonPath(phase) {
+  const p = ((phase % 1) + 1) % 1;
+  const cx = 50;
+  const cy = 50;
+  const r = 46;
+  if (p < 0.008 || p > 0.992) {
+    return "";
+  }
+  const k = Math.cos(p * Math.PI * 2);
+  const num = (value) => (Math.round(value * 100) / 100).toString();
+  const top = num(cy - r);
+  const bottom = num(cy + r);
+  if (p <= 0.5) {
+    const rx = Math.abs(k) * r;
+    const sweep = k < 0 ? 0 : 1;
+    const back = rx < 0.4 ? `L ${cx} ${top}` : `A ${num(rx)} ${r} 0 0 ${sweep} ${cx} ${top}`;
+    return `M ${cx} ${top} A ${r} ${r} 0 0 0 ${cx} ${bottom} ${back} Z`;
+  }
+  const bulge = -k;
+  const rx = Math.abs(bulge) * r;
+  const sweep = bulge < 0 ? 0 : 1;
+  const back = rx < 0.4 ? `L ${cx} ${top}` : `A ${num(rx)} ${r} 0 0 ${sweep} ${cx} ${top}`;
+  return `M ${cx} ${top} A ${r} ${r} 0 0 1 ${cx} ${bottom} ${back} Z`;
+}
+
+let moonKey = "";
+
+function easternMidnightUtc(date) {
+  const parts = easternDay.formatToParts(date);
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+  }
+  return Date.UTC(year, month - 1, day);
+}
+
+function daysUntilFullMoon(now, when) {
+  return Math.round((easternMidnightUtc(when) - easternMidnightUtc(now)) / 86_400_000);
+}
+
+function fullMoonWaitCopy(days) {
+  if (days <= 0) return "today";
+  if (days === 1) return "tomorrow";
+  return `in ${days} days`;
+}
+
+function paintMoon() {
+  const now = new Date();
+  const when = nextFullMoon(now);
+  const path = moonPath(moonPhase(now));
+  const dateText = fullMoonFormat.format(when);
+  const waitText = fullMoonWaitCopy(daysUntilFullMoon(now, when));
+  const key = `${path}|${dateText}|${waitText}`;
+  if (key !== moonKey) {
+    moonKey = key;
+    moonShape.setAttribute("d", path);
+    fullMoonEl.textContent = dateText;
+    fullMoonWaitEl.textContent = waitText;
+  }
+  window.setTimeout(paintMoon, 60_000);
+}
+
+paintMoon();
+
+const PHOTO_EVERY_MS = 20_000;
+const PHOTO_FADE_MS = 4_000;
+const WIKI_API = "https://commons.wikimedia.org/w/api.php";
+const NASA_API = "https://images-api.nasa.gov/search";
+const WIKI_CATEGORIES = [
+  "Featured pictures of landscapes",
+  "Quality images of landscapes",
+  "Featured pictures of mountains",
+  "Quality images of mountains",
+  "Quality images of waterfalls",
+  "Earth from space",
+  "Featured pictures of forests",
+  "Quality images of glaciers",
+  "Featured pictures of clouds",
+  "Featured pictures of volcanoes",
+  "Featured pictures of aurora",
+  "Featured pictures of galaxies",
+  "Underwater photographs of fish",
+];
+const NASA_QUERIES = [
+  "galaxy",
+  "nebula",
+  "aurora borealis",
+  "jupiter",
+  "saturn",
+  "mars surface",
+  "sahara",
+  "grand canyon",
+];
+const WIKI_BLOCK =
+  /\b(people|persons?|portraits?|hands?|crowds?|astronauts?|cosmonauts?|spacesuits?|selfies?|tourists?|divers?|swimmers?|children|child|kids|cities|city|urban|streets?|buildings?|villages?|towns?|churches?|temples?|mosques?|cathedrals?|skylines?|palaces?|castles?|statues?|skyscrapers?)\b/i;
+const NASA_BLOCK = /\b(astronauts?|cosmonauts?|spacesuits?|selfies?|tourists?|divers?|swimmers?|crowds?)\b/i;
+const NASA_NOT_PHOTO = /\b(diagrams?|illustrations?|schematics?|animations?|artist'?s? concepts?)\b/i;
+
+const photoA = document.getElementById("photo-a");
+const photoB = document.getElementById("photo-b");
+let photoUrls = [];
+let photoCursor = 0;
+let photoFront = photoA;
+let photoBack = photoB;
+let photoStarted = false;
+
+function shufflePhotos(list) {
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const swap = list[i];
+    list[i] = list[j];
+    list[j] = swap;
+  }
+  return list;
+}
+
+function addPhotoUrls(found) {
+  const seen = new Set(photoUrls);
+  const fresh = [];
+  for (let i = 0; i < found.length; i += 1) {
+    const url = found[i];
+    if (!seen.has(url)) {
+      seen.add(url);
+      fresh.push(url);
+    }
+  }
+  if (!fresh.length) {
+    return;
+  }
+  const upcoming = photoUrls.slice(photoCursor);
+  photoUrls = photoUrls.slice(0, photoCursor).concat(shufflePhotos(upcoming.concat(fresh)));
+}
+
+function preloadPhoto(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(url);
+    img.onerror = () => reject(new Error("photo"));
+    img.src = url;
+  });
+}
+
+async function takePhotoUrl() {
+  for (let attempt = 0; attempt < 8 && photoUrls.length; attempt += 1) {
+    const url = photoUrls[photoCursor % photoUrls.length];
+    photoCursor += 1;
+    try {
+      return await preloadPhoto(url);
+    } catch {
+      // Skip a URL the kiosk cannot load and try the next one.
+    }
+  }
+  return "";
+}
+
+function showPhoto(url) {
+  photoFront.style.zIndex = "0";
+  photoBack.style.zIndex = "1";
+  photoBack.src = url;
+  photoBack.classList.add("is-shown");
+  const outgoing = photoFront;
+  const incoming = photoBack;
+  window.setTimeout(() => {
+    outgoing.classList.add("no-fade");
+    outgoing.classList.remove("is-shown");
+    void outgoing.offsetWidth;
+    outgoing.classList.remove("no-fade");
+  }, PHOTO_FADE_MS);
+  photoFront = incoming;
+  photoBack = outgoing;
+}
+
+async function advancePhoto() {
+  const url = await takePhotoUrl();
+  if (url) {
+    showPhoto(url);
+  }
+  window.setTimeout(advancePhoto, PHOTO_EVERY_MS);
+}
+
+function startPhotos() {
+  if (photoStarted || !photoUrls.length) {
+    return;
+  }
+  photoStarted = true;
+  advancePhoto();
+}
+
+async function fetchWikiCategory(name) {
+  const url = new URL(WIKI_API);
+  url.searchParams.set("action", "query");
+  url.searchParams.set("format", "json");
+  url.searchParams.set("origin", "*");
+  url.searchParams.set("generator", "categorymembers");
+  url.searchParams.set("gcmtitle", `Category:${name}`);
+  url.searchParams.set("gcmtype", "file");
+  url.searchParams.set("gcmlimit", "50");
+  url.searchParams.set("prop", "imageinfo");
+  url.searchParams.set("iiprop", "mime|size|url|extmetadata");
+  url.searchParams.set("iiurlwidth", "1920");
+  url.searchParams.set("iiextmetadatafilter", "Categories");
+  const response = await fetch(url);
+  if (!response.ok) {
+    return [];
+  }
+  const data = await response.json();
+  const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
+  const found = [];
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i];
+    const info = page.imageinfo && page.imageinfo[0];
+    if (!info || !info.thumburl || !/^image\/(jpeg|png|webp)$/.test(info.mime)) {
+      continue;
+    }
+    if ((info.width || 0) < 1200 || (info.height || 0) < 600) {
+      continue;
+    }
+    const categories = String(
+      info.extmetadata && info.extmetadata.Categories && info.extmetadata.Categories.value || "",
+    ).replace(/<[^>]+>/g, " ");
+    if (WIKI_BLOCK.test(`${page.title} ${categories}`)) {
+      continue;
+    }
+    found.push(info.thumburl);
+  }
+  return found;
+}
+
+function nasaImageUrl(item) {
+  const links = Array.isArray(item.links) ? item.links : [];
+  const images = [];
+  for (let i = 0; i < links.length; i += 1) {
+    const link = links[i];
+    if (link.render === "image" && typeof link.href === "string" && /\.jpe?g($|\?)/i.test(link.href)) {
+      images.push(link);
+    }
+  }
+  const fit = images.filter((link) => (link.width || 0) >= 1200 && (link.size || 0) > 0 && link.size <= 1_600_000);
+  fit.sort((a, b) => b.width - a.width);
+  if (fit.length) {
+    return fit[0].href;
+  }
+  for (let i = 0; i < images.length; i += 1) {
+    if (/~medium\.jpe?g$/i.test(images[i].href)) {
+      return images[i].href;
+    }
+  }
+  return "";
+}
+
+async function fetchNasaQuery(query) {
+  const url = new URL(NASA_API);
+  url.searchParams.set("media_type", "image");
+  url.searchParams.set("page_size", "40");
+  url.searchParams.set("q", query);
+  const response = await fetch(url);
+  if (!response.ok) {
+    return [];
+  }
+  const data = await response.json();
+  const items = data.collection && Array.isArray(data.collection.items) ? data.collection.items : [];
+  const found = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const meta = item.data && item.data[0];
+    if (!meta) {
+      continue;
+    }
+    const keywords = Array.isArray(meta.keywords) ? meta.keywords : [];
+    const blob = `${meta.title || ""} ${meta.description || ""} ${keywords.join(" ")}`;
+    const keywordHit = keywords.some((keyword) => /^(people|person|astronauts?|crew|crowds?)$/i.test(keyword));
+    if (keywordHit || NASA_BLOCK.test(blob) || NASA_NOT_PHOTO.test(blob)) {
+      continue;
+    }
+    const imageUrl = nasaImageUrl(item);
+    if (imageUrl) {
+      found.push(imageUrl);
+    }
+  }
+  return found;
+}
+
+async function loadPhotoPool() {
+  const jobs = WIKI_CATEGORIES.map((name) => () => fetchWikiCategory(name)).concat(
+    NASA_QUERIES.map((query) => () => fetchNasaQuery(query)),
+  );
+  for (let i = 0; i < jobs.length; i += 1) {
+    try {
+      addPhotoUrls(await jobs[i]());
+    } catch {
+      // One source failing should not stop the rest of the pool.
+    }
+    if (!photoStarted && photoUrls.length >= 12) {
+      startPhotos();
+    }
+    await new Promise((resolve) => {
+      window.setTimeout(resolve, 250);
+    });
+  }
+  if (!photoStarted) {
+    if (photoUrls.length) {
+      startPhotos();
+      return;
+    }
+    window.setTimeout(loadPhotoPool, 60_000);
+  }
+}
+
+loadPhotoPool();
+
+const GLOW_ENABLED = false;
+const glow = document.getElementById("glow");
+const GLOW_VERT = `#version 300 es
+void main() {
+  float id = float(gl_VertexID);
+  gl_Position = vec4(id == 1.0 ? 3.0 : -1.0, id == 2.0 ? 3.0 : -1.0, 0.0, 1.0);
+}`;
+const GLOW_FRAG = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform float uTime;
+out vec4 fragColor;
+
+vec3 linearOklch(float L, float C, float Hdeg) {
+  float h = Hdeg * 0.01745329251;
+  float a = C * cos(h);
+  float bb = C * sin(h);
+  float l_ = L + 0.3963377774 * a + 0.2158037573 * bb;
+  float m_ = L - 0.1055613458 * a - 0.0638541728 * bb;
+  float s_ = L - 0.0894841775 * a - 1.2914855480 * bb;
+  float l = l_ * l_ * l_;
+  float m = m_ * m_ * m_;
+  float s = s_ * s_ * s_;
+  return vec3(
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  );
+}
+
+bool inGamut(vec3 c) {
+  return c.r >= 0.0 && c.r <= 1.0 && c.g >= 0.0 && c.g <= 1.0 && c.b >= 0.0 && c.b <= 1.0;
+}
+
+float fitChroma(float L, float Hdeg) {
+  float lo = 0.0;
+  float hi = 0.34;
+  for (int i = 0; i < 8; i++) {
+    float mid = 0.5 * (lo + hi);
+    if (inGamut(linearOklch(L, mid, Hdeg))) lo = mid;
+    else hi = mid;
+  }
+  return lo * 0.96;
+}
+
+float encode(float c) {
+  c = clamp(c, 0.0, 1.0);
+  return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 0.4166667) - 0.055;
+}
+
+float yellowness(float Hdeg) {
+  float h = mod(Hdeg, 360.0);
+  return smoothstep(55.0, 90.0, h) * (1.0 - smoothstep(115.0, 155.0, h));
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes;
+  float drift = uTime * 0.035;
+  vec2 violet = vec2(0.26 + 0.16 * sin(drift * 0.70 + 1.1), 0.30 + 0.14 * cos(drift * 0.55));
+  vec2 pink = vec2(0.70 + 0.15 * sin(drift * 0.62 + 2.2), 0.58 + 0.16 * cos(drift * 0.48 + 1.6));
+  vec2 orange = vec2(0.76 + 0.14 * sin(drift * 0.58 + 3.3), 0.24 + 0.13 * cos(drift * 0.66 + 2.4));
+  float spin = mod(uTime, 180.0) * 2.0;
+  float hDeep = spin;
+  float hViolet = spin + 32.48;
+  float hPink = spin + 63.84;
+  float hOrange = spin + 95.2;
+  float wViolet = exp(-dot(uv - violet, uv - violet) * 6.2);
+  float wPink = exp(-dot(uv - pink, uv - pink) * 6.2);
+  float wOrange = exp(-dot(uv - orange, uv - orange) * 5.6);
+  float vividW = wViolet + wPink + wOrange;
+  float H = (hViolet * wViolet + hPink * wPink + hOrange * wOrange) / max(vividW, 0.0001);
+  float cover = smoothstep(0.06, 0.48, vividW);
+  H = mix(hDeep, H, cover);
+  float warm = yellowness(H);
+  float deepL = mix(0.52, 0.66, warm);
+  float vividL = mix(0.66, 0.76, warm);
+  float L = mix(deepL, vividL, cover);
+  vec3 lin = linearOklch(L, fitChroma(L, H), H);
+  vec3 rgb = vec3(encode(lin.r), encode(lin.g), encode(lin.b));
+  float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  rgb *= min(1.0, 0.78 / max(y, 0.0001));
+  fragColor = vec4(rgb, 1.0);
+}`;
+
+let glowGl = null;
+let glowTime = null;
+let glowRes = null;
+let glowW = 0;
+let glowH = 0;
+let glowFrame = 0;
+
+function compileGlow(gl, type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
+}
+
+function initGlow() {
+  glowGl = glow.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: "low-power",
+  });
+  if (!glowGl) {
+    return false;
+  }
+  const vert = compileGlow(glowGl, glowGl.VERTEX_SHADER, GLOW_VERT);
+  const frag = compileGlow(glowGl, glowGl.FRAGMENT_SHADER, GLOW_FRAG);
+  if (!vert || !frag) {
+    glowGl = null;
+    return false;
+  }
+  const program = glowGl.createProgram();
+  glowGl.attachShader(program, vert);
+  glowGl.attachShader(program, frag);
+  glowGl.linkProgram(program);
+  if (!glowGl.getProgramParameter(program, glowGl.LINK_STATUS)) {
+    glowGl = null;
+    return false;
+  }
+  glowGl.useProgram(program);
+  glowTime = glowGl.getUniformLocation(program, "uTime");
+  glowRes = glowGl.getUniformLocation(program, "uRes");
+  glowW = 0;
+  glowH = 0;
+  return true;
+}
+
+function fitGlow() {
+  const scale = Math.min(1, 960 / Math.max(window.innerWidth, 1));
+  const nextW = Math.max(2, Math.round(window.innerWidth * scale));
+  const nextH = Math.max(2, Math.round(window.innerHeight * scale));
+  if (nextW === glowW && nextH === glowH) {
+    return;
+  }
+  glowW = nextW;
+  glowH = nextH;
+  glow.width = nextW;
+  glow.height = nextH;
+  glowGl.viewport(0, 0, nextW, nextH);
+}
+
+function paintGlow(now) {
+  fitGlow();
+  glowGl.uniform1f(glowTime, now * 0.001);
+  glowGl.uniform2f(glowRes, glowW, glowH);
+  glowGl.drawArrays(glowGl.TRIANGLES, 0, 3);
+}
+
+function glowLoop(now) {
+  paintGlow(now);
+  glowFrame = window.requestAnimationFrame(glowLoop);
+}
+
+function startGlow() {
+  if (document.hidden || !glowGl) {
+    return;
+  }
+  window.cancelAnimationFrame(glowFrame);
+  glowFrame = window.requestAnimationFrame(glowLoop);
+}
+
+if (GLOW_ENABLED) {
+  glow.addEventListener("webglcontextlost", (event) => {
+    event.preventDefault();
+    window.cancelAnimationFrame(glowFrame);
+    glowGl = null;
+  });
+
+  glow.addEventListener("webglcontextrestored", () => {
+    if (initGlow()) {
+      startGlow();
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      window.cancelAnimationFrame(glowFrame);
+      return;
+    }
+    startGlow();
+  });
+
+  if (initGlow()) {
+    startGlow();
+  }
+}
