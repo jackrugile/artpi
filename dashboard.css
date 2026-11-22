@@ -13,6 +13,7 @@ body {
   overflow: hidden;
   color: white;
   cursor: none;
+  touch-action: none;
   font-family: Inter, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   background-color: #070b10;

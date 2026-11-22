@@ -45,6 +45,7 @@ exec "$BROWSER" \
   --disable-infobars \
   --disable-session-crashed-bubble \
   --incognito \
+  --disable-pinch \
   --autoplay-policy=no-user-gesture-required \
   --check-for-update-interval=31536000 \
   "$KIOSK_URL"
