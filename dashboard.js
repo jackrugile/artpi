@@ -1,15 +1,21 @@
 const TICKER_URL = "https://api.exchange.coinbase.com/products/BTC-USD/ticker";
 const STATS_URL = "https://api.exchange.coinbase.com/products/BTC-USD/stats";
+const CANDLES_URL = "https://api.exchange.coinbase.com/products/BTC-USD/candles";
 const WEATHER_URL =
   "https://api.open-meteo.com/v1/forecast?latitude=28.03&longitude=-80.59&current=temperature_2m,weather_code&daily=sunrise,sunset&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=1";
 
 // Coinbase public REST allows 10 requests/second per IP. The PC and the Pi
-// share that budget. Each browser polls the ticker every 250ms (8/s together).
-// The 24-hour open is one stats request every 10 seconds (0.2/s together).
+// share that budget. The ticker polls every 250ms. The 24-hour open is one
+// stats request every 10 seconds. The day line is the same 5-minute candle
+// request the Bitcoin page uses, once a minute, with backoff.
 const TICK_MS = 250;
 const STATS_MS = 10_000;
+const CANDLE_MS = 60_000;
 const TICK_BACKOFF_MAX_MS = 10_000;
 const STATS_BACKOFF_MAX_MS = 5 * 60_000;
+const CANDLE_BACKOFF_MAX_MS = 5 * 60_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CANDLE_GRANULARITY = 300;
 
 // Open-Meteo's current block steps every 15 minutes, and the free tier is
 // fine with far more than this. Ten minutes stays well under the limit.
@@ -34,6 +40,7 @@ const conditionsEl = document.getElementById("conditions");
 const iconEl = document.getElementById("weather-icon");
 const priceEl = document.getElementById("price");
 const changeEl = document.getElementById("change");
+const chartEl = document.getElementById("btc-day");
 const sunriseEl = document.getElementById("sunrise");
 const sunsetEl = document.getElementById("sunset");
 const moonShape = document.getElementById("moon-shape");
@@ -94,8 +101,10 @@ paintClock();
 let tickDelay = TICK_MS;
 let statsDelay = STATS_MS;
 let weatherDelay = WEATHER_MS;
+let candleDelay = CANDLE_MS;
 let latest = null;
 let open = null;
+let dayCloses = [];
 
 function nextDelay(current, floor, ceiling, response) {
   const retryAfter = Number(response && response.headers.get("retry-after"));
@@ -195,6 +204,7 @@ async function tick() {
       priceEl.textContent = formatThousands(amount);
       tickDelay = TICK_MS;
       renderChange();
+      drawDay();
     }
   } catch {
     tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
@@ -255,9 +265,97 @@ async function loadWeather() {
   window.setTimeout(loadWeather, weatherDelay);
 }
 
+function drawDay() {
+  const points = dayCloses.slice();
+  if (latest != null) {
+    points.push({ t: Date.now() / 1000, v: latest });
+  }
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  if (width < 2 || height < 2 || points.length < 2) {
+    chartEl.replaceChildren();
+    return;
+  }
+  let min = points[0].v;
+  let max = points[0].v;
+  let t0 = points[0].t;
+  let t1 = points[0].t;
+  for (let i = 1; i < points.length; i += 1) {
+    const point = points[i];
+    if (point.v < min) min = point.v;
+    if (point.v > max) max = point.v;
+    if (point.t < t0) t0 = point.t;
+    if (point.t > t1) t1 = point.t;
+  }
+  const span = max - min || 1;
+  const timeSpan = t1 - t0 || 1;
+  const band = 0.50;
+  const padY = (height * (1 - band)) / 2;
+  const usable = height * band;
+  let d = "";
+  for (let i = 0; i < points.length; i += 1) {
+    const point = points[i];
+    const x = ((point.t - t0) / timeSpan) * width;
+    const y = padY + (1 - (point.v - min) / span) * usable;
+    d += `${i === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+    if (i !== points.length - 1) {
+      d += " ";
+    }
+  }
+  let path = chartEl.querySelector(".line");
+  if (!path) {
+    path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("class", "line");
+    chartEl.appendChild(path);
+  }
+  path.setAttribute("d", d);
+  chartEl.setAttribute("viewBox", `0 0 ${width} ${height}`);
+}
+
+async function loadCandles() {
+  let response = null;
+  try {
+    const end = new Date();
+    const start = new Date(end.getTime() - DAY_MS);
+    const url = `${CANDLES_URL}?granularity=${CANDLE_GRANULARITY}&start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
+    response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) {
+      candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
+    } else {
+      const rows = await response.json();
+      if (!Array.isArray(rows) || rows.length === 0) {
+        throw new Error("candles");
+      }
+      const startSec = start.getTime() / 1000;
+      const closes = [];
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const t = Number(row[0]);
+        const close = Number(row[4]);
+        if (Number.isFinite(t) && t >= startSec && Number.isFinite(close)) {
+          closes.push({ t, v: close });
+        }
+      }
+      if (closes.length < 2) {
+        throw new Error("candles");
+      }
+      closes.sort((a, b) => a.t - b.t);
+      dayCloses = closes;
+      candleDelay = CANDLE_MS;
+      drawDay();
+    }
+  } catch {
+    candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
+  }
+  window.setTimeout(loadCandles, candleDelay);
+}
+
+window.addEventListener("resize", drawDay);
+
 tick();
 loadStats();
 loadWeather();
+loadCandles();
 
 const MOON_EPOCH = 2451550.09766;
 const MOON_MONTH = 29.530588861;
