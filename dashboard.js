@@ -5,12 +5,16 @@ const WEATHER_URL =
   "https://api.open-meteo.com/v1/forecast?latitude=28.03&longitude=-80.59&current=temperature_2m,weather_code&daily=sunrise,sunset&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=1";
 
 // Coinbase public REST allows 10 requests/second per IP. The PC and the Pi
-// share that budget. The ticker polls every 250ms. The 24-hour open is one
-// stats request every 10 seconds. The day line is the same 5-minute candle
-// request the Bitcoin page uses, once a minute, with backoff.
-const TICK_MS = 250;
+// share that budget, and the ticker response is cached for about 1 second.
+// Polling it every 250ms ran for hours, then one stalled socket never
+// resolved and the price froze. Once a second still feels live. The 24-hour
+// open is one stats request every 10 seconds. The day line is one 5-minute
+// candle request per minute. Every fetch times out, and the next poll is
+// always scheduled.
+const TICK_MS = 1_000;
 const STATS_MS = 10_000;
 const CANDLE_MS = 60_000;
+const FETCH_TIMEOUT_MS = 10_000;
 const TICK_BACKOFF_MAX_MS = 10_000;
 const STATS_BACKOFF_MAX_MS = 5 * 60_000;
 const CANDLE_BACKOFF_MAX_MS = 5 * 60_000;
@@ -77,23 +81,26 @@ const easternDay = new Intl.DateTimeFormat("en-US", {
 });
 
 function paintClock() {
-  const now = new Date();
-  dateEl.textContent = dateFormat.format(now);
-  const parts = timeFormat.formatToParts(now);
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    if (part.type === "hour") {
-      hourEl.textContent = part.value;
-    } else if (part.type === "minute") {
-      minuteEl.textContent = part.value;
-    } else if (part.type === "second") {
-      secondEl.textContent = part.value;
-    } else if (part.type === "dayPeriod") {
-      periodEl.textContent = ` ${part.value}`;
+  try {
+    const now = new Date();
+    dateEl.textContent = dateFormat.format(now);
+    const parts = timeFormat.formatToParts(now);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.type === "hour") {
+        hourEl.textContent = part.value;
+      } else if (part.type === "minute") {
+        minuteEl.textContent = part.value;
+      } else if (part.type === "second") {
+        secondEl.textContent = part.value;
+      } else if (part.type === "dayPeriod") {
+        periodEl.textContent = ` ${part.value}`;
+      }
     }
+  } finally {
+    const delay = 1000 - (Date.now() % 1000);
+    window.setTimeout(paintClock, delay);
   }
-  const delay = 1000 - (Date.now() % 1000);
-  window.setTimeout(paintClock, delay);
 }
 
 paintClock();
@@ -106,12 +113,50 @@ let latest = null;
 let open = null;
 let dayCloses = [];
 
-function nextDelay(current, floor, ceiling, response) {
-  const retryAfter = Number(response && response.headers.get("retry-after"));
-  if (response && response.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0) {
-    return Math.min(Math.max(retryAfter * 1000, current * 2), ceiling);
+function fetchWithTimeout(url, timeoutMs) {
+  const limit = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return fetch(url, { cache: "no-store", signal: AbortSignal.timeout(limit) });
   }
-  return Math.min(Math.max(current * 2, floor * 2), ceiling);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), limit);
+  return fetch(url, { cache: "no-store", signal: controller.signal }).finally(() => {
+    window.clearTimeout(timer);
+  });
+}
+
+function retryAfterMs(response) {
+  if (!response || !response.headers || !response.headers.get) {
+    return 0;
+  }
+  const raw = response.headers.get("retry-after");
+  if (!raw) {
+    return 0;
+  }
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000;
+  }
+  const when = Date.parse(raw);
+  if (Number.isFinite(when)) {
+    return Math.max(0, when - Date.now());
+  }
+  return 0;
+}
+
+function nextDelay(current, floor, ceiling, response) {
+  const safeFloor = floor > 0 ? floor : 1_000;
+  const safeCeiling = ceiling >= safeFloor ? ceiling : safeFloor;
+  const base = Number.isFinite(current) && current > 0 ? current : safeFloor;
+  const wait = retryAfterMs(response);
+  if (response && response.status === 429) {
+    const retry = wait > 0 ? wait : Math.max(base * 2, safeFloor * 2);
+    return Math.min(Math.max(retry, safeFloor), safeCeiling);
+  }
+  if (response && !response.ok) {
+    return Math.min(Math.max(base * 2, safeFloor), safeCeiling);
+  }
+  return safeFloor;
 }
 
 function formatThousands(amount) {
@@ -191,7 +236,7 @@ function paintSun(el, value) {
 async function tick() {
   let response = null;
   try {
-    response = await fetch(TICKER_URL, { cache: "no-store" });
+    response = await fetchWithTimeout(TICKER_URL, FETCH_TIMEOUT_MS);
     if (!response.ok) {
       tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
     } else {
@@ -204,18 +249,23 @@ async function tick() {
       priceEl.textContent = formatThousands(amount);
       tickDelay = TICK_MS;
       renderChange();
-      drawDay();
+      try {
+        drawDay();
+      } catch {
+        // A chart draw failure should not slow the price.
+      }
     }
   } catch {
     tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
+  } finally {
+    window.setTimeout(tick, tickDelay);
   }
-  window.setTimeout(tick, tickDelay);
 }
 
 async function loadStats() {
   let response = null;
   try {
-    response = await fetch(STATS_URL, { cache: "no-store" });
+    response = await fetchWithTimeout(STATS_URL, FETCH_TIMEOUT_MS);
     if (!response.ok) {
       statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
     } else {
@@ -230,14 +280,15 @@ async function loadStats() {
     }
   } catch {
     statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
+  } finally {
+    window.setTimeout(loadStats, statsDelay);
   }
-  window.setTimeout(loadStats, statsDelay);
 }
 
 async function loadWeather() {
   let response = null;
   try {
-    response = await fetch(WEATHER_URL, { cache: "no-store" });
+    response = await fetchWithTimeout(WEATHER_URL, FETCH_TIMEOUT_MS);
     if (!response.ok) {
       weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
     } else {
@@ -261,8 +312,9 @@ async function loadWeather() {
     }
   } catch {
     weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
+  } finally {
+    window.setTimeout(loadWeather, weatherDelay);
   }
-  window.setTimeout(loadWeather, weatherDelay);
 }
 
 function drawDay() {
@@ -318,7 +370,7 @@ async function loadCandles() {
     const end = new Date();
     const start = new Date(end.getTime() - DAY_MS);
     const url = `${CANDLES_URL}?granularity=${CANDLE_GRANULARITY}&start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
-    response = await fetch(url, { cache: "no-store" });
+    response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
     if (!response.ok) {
       candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
     } else {
@@ -346,8 +398,9 @@ async function loadCandles() {
     }
   } catch {
     candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
+  } finally {
+    window.setTimeout(loadCandles, candleDelay);
   }
-  window.setTimeout(loadCandles, candleDelay);
 }
 
 window.addEventListener("resize", drawDay);
@@ -546,19 +599,22 @@ function fullMoonWaitCopy(days) {
 }
 
 function paintMoon() {
-  const now = new Date();
-  const when = nextFullMoon(now);
-  const path = moonPath(moonPhase(now));
-  const dateText = fullMoonFormat.format(when);
-  const waitText = fullMoonWaitCopy(daysUntilFullMoon(now, when));
-  const key = `${path}|${dateText}|${waitText}`;
-  if (key !== moonKey) {
-    moonKey = key;
-    moonShape.setAttribute("d", path);
-    fullMoonEl.textContent = dateText;
-    fullMoonWaitEl.textContent = waitText;
+  try {
+    const now = new Date();
+    const when = nextFullMoon(now);
+    const path = moonPath(moonPhase(now));
+    const dateText = fullMoonFormat.format(when);
+    const waitText = fullMoonWaitCopy(daysUntilFullMoon(now, when));
+    const key = `${path}|${dateText}|${waitText}`;
+    if (key !== moonKey) {
+      moonKey = key;
+      moonShape.setAttribute("d", path);
+      fullMoonEl.textContent = dateText;
+      fullMoonWaitEl.textContent = waitText;
+    }
+  } finally {
+    window.setTimeout(paintMoon, 60_000);
   }
-  window.setTimeout(paintMoon, 60_000);
 }
 
 paintMoon();
@@ -635,8 +691,19 @@ function addPhotoUrls(found) {
 function preloadPhoto(url) {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(url);
-    img.onerror = () => reject(new Error("photo"));
+    const timer = window.setTimeout(() => {
+      img.onload = null;
+      img.onerror = null;
+      reject(new Error("photo"));
+    }, 15_000);
+    img.onload = () => {
+      window.clearTimeout(timer);
+      resolve(url);
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      reject(new Error("photo"));
+    };
     img.src = url;
   });
 }
@@ -672,11 +739,14 @@ function showPhoto(url) {
 }
 
 async function advancePhoto() {
-  const url = await takePhotoUrl();
-  if (url) {
-    showPhoto(url);
+  try {
+    const url = await takePhotoUrl();
+    if (url) {
+      showPhoto(url);
+    }
+  } finally {
+    window.setTimeout(advancePhoto, PHOTO_EVERY_MS);
   }
-  window.setTimeout(advancePhoto, PHOTO_EVERY_MS);
 }
 
 function startPhotos() {
@@ -700,7 +770,7 @@ async function fetchWikiCategory(name) {
   url.searchParams.set("iiprop", "mime|size|url|extmetadata");
   url.searchParams.set("iiurlwidth", "1920");
   url.searchParams.set("iiextmetadatafilter", "Categories");
-  const response = await fetch(url);
+  const response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
   if (!response.ok) {
     return [];
   }
@@ -754,7 +824,7 @@ async function fetchNasaQuery(query) {
   url.searchParams.set("media_type", "image");
   url.searchParams.set("page_size", "40");
   url.searchParams.set("q", query);
-  const response = await fetch(url);
+  const response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
   if (!response.ok) {
     return [];
   }
