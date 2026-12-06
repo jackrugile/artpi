@@ -18,6 +18,8 @@ const PRICE_STALE_MS = 60_000;
 const PRICE_RELOAD_MS = 3 * 60_000;
 const CANDLE_STALE_MS = 3 * 60_000;
 const WEATHER_STALE_MS = 25 * 60_000;
+const PHOTO_STALE_MS = 90_000;
+const PHOTO_RELOAD_MS = 4 * 60_000;
 const WATCH_MS = 15_000;
 const VERSION_MS = 3 * 60_000;
 const RELOAD_COOLDOWN_MS = 15 * 60_000;
@@ -137,6 +139,7 @@ const priceLoop = makeLoop();
 const statsLoop = makeLoop();
 const weatherLoop = makeLoop();
 const candleLoop = makeLoop();
+const photoLoop = makeLoop();
 
 function fetchWithTimeout(url, timeoutMs, parentSignal) {
   const limit = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
@@ -661,7 +664,15 @@ function watchFreshness() {
     kick(weatherLoop, WEATHER_STALE_MS, () => {
       weatherDelay = WEATHER_MS;
     }, loadWeather);
-    if (staleFor(priceLoop.okAt) > PRICE_RELOAD_MS || staleFor(candleLoop.okAt) > CANDLE_STALE_MS * 2 || staleFor(weatherLoop.okAt) > WEATHER_STALE_MS + WEATHER_MS) {
+    if (staleFor(photoLoop.okAt) > PHOTO_STALE_MS && Date.now() - photoLoop.lastRestart >= PHOTO_STALE_MS) {
+      photoLoop.lastRestart = Date.now();
+      if (photoUrls.length) {
+        photoStarted = true;
+        restartLoop(photoLoop, advancePhoto);
+      }
+      maybeRefillPhotos();
+    }
+    if (staleFor(priceLoop.okAt) > PRICE_RELOAD_MS || staleFor(candleLoop.okAt) > CANDLE_STALE_MS * 2 || staleFor(weatherLoop.okAt) > WEATHER_STALE_MS + WEATHER_MS || staleFor(photoLoop.okAt) > PHOTO_RELOAD_MS) {
       reloadStale();
     }
   } finally {
@@ -889,6 +900,9 @@ const PHOTO_EVERY_MS = 20_000;
 const PHOTO_FADE_MS = 4_000;
 const WIKI_API = "https://commons.wikimedia.org/w/api.php";
 const NASA_API = "https://images-api.nasa.gov/search";
+const PHOTO_LOAD_MS = 8_000;
+const PHOTO_RETRY_MS = 5_000;
+const PHOTO_POOL_GAP_MS = 1_100;
 const WIKI_CATEGORIES = [
   "Featured pictures of landscapes",
   "Quality images of landscapes",
@@ -903,6 +917,14 @@ const WIKI_CATEGORIES = [
   "Featured pictures of aurora",
   "Featured pictures of galaxies",
   "Underwater photographs of fish",
+  "Featured pictures of lakes",
+  "Quality images of lakes",
+  "Featured pictures of caves",
+  "Featured pictures of lightning",
+  "Featured pictures of snow",
+  "Featured pictures of ice",
+  "Featured pictures of coral",
+  "Underwater photographs of corals",
 ];
 const NASA_QUERIES = [
   "galaxy",
@@ -913,11 +935,30 @@ const NASA_QUERIES = [
   "mars surface",
   "sahara",
   "grand canyon",
+  "earth from space",
+  "hurricane",
+  "glacier",
+  "ocean",
+  "forest",
+  "desert",
+  "moon surface",
+  "milky way",
+  "volcano",
+  "coral reef",
+  "iceberg",
+  "lightning",
+  "canyon",
+  "underwater",
+  "storm clouds",
+  "snow landscape",
+  "cave",
+  "wildlife",
+  "birds",
 ];
 const WIKI_BLOCK =
   /\b(people|persons?|portraits?|hands?|crowds?|astronauts?|cosmonauts?|spacesuits?|selfies?|tourists?|divers?|swimmers?|children|child|kids|cities|city|urban|streets?|buildings?|villages?|towns?|churches?|temples?|mosques?|cathedrals?|skylines?|palaces?|castles?|statues?|skyscrapers?)\b/i;
-const NASA_BLOCK = /\b(astronauts?|cosmonauts?|spacesuits?|selfies?|tourists?|divers?|swimmers?|crowds?)\b/i;
-const NASA_NOT_PHOTO = /\b(diagrams?|illustrations?|schematics?|animations?|artist'?s? concepts?)\b/i;
+const NASA_BLOCK = /\b(astronauts?|cosmonauts?|spacesuits?|selfies?|tourists?|divers?|swimmers?|crowds?|people|persons?|portraits?|hands?|children|child|kids)\b/i;
+const NASA_NOT_PHOTO = /\b(diagrams?|illustrations?|schematics?|animations?|artist'?s? concepts?|charts?|maps?|logos?|posters?|graphs?|stud(y|ies))\b/i;
 
 const photoA = document.getElementById("photo-a");
 const photoB = document.getElementById("photo-b");
@@ -954,34 +995,59 @@ function addPhotoUrls(found) {
   photoUrls = photoUrls.slice(0, photoCursor).concat(shufflePhotos(upcoming.concat(fresh)));
 }
 
-function preloadPhoto(url) {
+function preloadPhoto(url, signal) {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    const timer = window.setTimeout(() => {
+    let timer = 0;
+    let settled = false;
+    let onAbort = () => {};
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
       img.onload = null;
       img.onerror = null;
-      reject(new Error("photo"));
-    }, 15_000);
-    img.onload = () => {
-      window.clearTimeout(timer);
+      if (error) {
+        img.src = "";
+        reject(error);
+        return;
+      }
       resolve(url);
     };
-    img.onerror = () => {
-      window.clearTimeout(timer);
-      reject(new Error("photo"));
-    };
+    onAbort = () => finish(new Error("aborted"));
+    if (signal) {
+      if (signal.aborted) {
+        finish(new Error("aborted"));
+        return;
+      }
+      signal.addEventListener("abort", onAbort);
+    }
+    timer = window.setTimeout(() => finish(new Error("photo")), PHOTO_LOAD_MS);
+    img.onload = () => finish();
+    img.onerror = () => finish(new Error("photo"));
     img.src = url;
   });
 }
 
-async function takePhotoUrl() {
-  for (let attempt = 0; attempt < 8 && photoUrls.length; attempt += 1) {
+async function takePhotoUrl(signal) {
+  const attempts = Math.min(2, photoUrls.length);
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (signal && signal.aborted) {
+      return "";
+    }
     const url = photoUrls[photoCursor % photoUrls.length];
     photoCursor += 1;
     try {
-      return await preloadPhoto(url);
+      return await preloadPhoto(url, signal);
     } catch {
-      // Skip a URL the kiosk cannot load and try the next one.
+      if (signal && signal.aborted) {
+        return "";
+      }
     }
   }
   return "";
@@ -1005,13 +1071,29 @@ function showPhoto(url) {
 }
 
 async function advancePhoto() {
+  const loop = photoLoop;
+  const gen = loop.gen;
+  let shown = false;
   try {
-    const url = await takePhotoUrl();
+    const url = await takePhotoUrl(loop.abort.signal);
+    if (gen !== loop.gen) {
+      return;
+    }
     if (url) {
       showPhoto(url);
+      loop.okAt = Date.now();
+      shown = true;
     }
+  } catch {
+    // A failed load retries below while this generation is still current.
   } finally {
-    window.setTimeout(advancePhoto, PHOTO_EVERY_MS);
+    if (gen === loop.gen) {
+      window.setTimeout(() => {
+        if (gen === loop.gen) {
+          advancePhoto();
+        }
+      }, shown ? PHOTO_EVERY_MS : PHOTO_RETRY_MS);
+    }
   }
 }
 
@@ -1038,7 +1120,7 @@ async function fetchWikiCategory(name) {
   url.searchParams.set("iiextmetadatafilter", "Categories");
   const response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
   if (!response.ok) {
-    return [];
+    throw new Error("wiki");
   }
   const data = await readBody(response, FETCH_TIMEOUT_MS);
   const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
@@ -1049,7 +1131,7 @@ async function fetchWikiCategory(name) {
     if (!info || !info.thumburl || !/^image\/(jpeg|png|webp)$/.test(info.mime)) {
       continue;
     }
-    if ((info.width || 0) < 1200 || (info.height || 0) < 600) {
+    if ((info.width || 0) < 1280 || (info.height || 0) < 720 || info.width < info.height) {
       continue;
     }
     const categories = String(
@@ -1072,15 +1154,25 @@ function nasaImageUrl(item) {
       images.push(link);
     }
   }
-  const fit = images.filter((link) => (link.width || 0) >= 1200 && (link.size || 0) > 0 && link.size <= 1_600_000);
+  const fit = images.filter((link) => {
+    const width = link.width || 0;
+    const height = link.height || 0;
+    const size = link.size || 0;
+    return width >= 1280 && height >= 720 && width >= height && size > 0 && size <= 1_600_000;
+  });
   fit.sort((a, b) => b.width - a.width);
   if (fit.length) {
     return fit[0].href;
   }
-  for (let i = 0; i < images.length; i += 1) {
-    if (/~medium\.jpe?g$/i.test(images[i].href)) {
-      return images[i].href;
-    }
+  const roomy = images.filter((link) => {
+    const width = link.width || 0;
+    const height = link.height || 0;
+    const size = link.size || 0;
+    return width >= 1280 && height >= 720 && width >= height && size > 1_600_000 && size <= 4_000_000;
+  });
+  roomy.sort((a, b) => a.size - b.size);
+  if (roomy.length) {
+    return roomy[0].href;
   }
   return "";
 }
@@ -1088,11 +1180,11 @@ function nasaImageUrl(item) {
 async function fetchNasaQuery(query) {
   const url = new URL(NASA_API);
   url.searchParams.set("media_type", "image");
-  url.searchParams.set("page_size", "40");
+  url.searchParams.set("page_size", "100");
   url.searchParams.set("q", query);
   const response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
   if (!response.ok) {
-    return [];
+    throw new Error("nasa");
   }
   const data = await readBody(response, FETCH_TIMEOUT_MS);
   const items = data.collection && Array.isArray(data.collection.items) ? data.collection.items : [];
@@ -1117,33 +1209,148 @@ async function fetchNasaQuery(query) {
   return found;
 }
 
-async function loadPhotoPool() {
-  const jobs = WIKI_CATEGORIES.map((name) => () => fetchWikiCategory(name)).concat(
-    NASA_QUERIES.map((query) => () => fetchNasaQuery(query)),
+let photoPoolBusy = false;
+let photoPoolAt = 0;
+let photoRefillTimer = 0;
+
+function photoJobs(names, queries) {
+  return names.map((name) => () => fetchWikiCategory(name)).concat(
+    queries.map((query) => () => fetchNasaQuery(query)),
   );
+}
+
+async function runPhotoJobs(jobs) {
+  const failed = [];
   for (let i = 0; i < jobs.length; i += 1) {
     try {
       addPhotoUrls(await jobs[i]());
     } catch {
-      // One source failing should not stop the rest of the pool.
+      failed.push(jobs[i]);
     }
     if (!photoStarted && photoUrls.length >= 12) {
       startPhotos();
     }
     await new Promise((resolve) => {
-      window.setTimeout(resolve, 250);
+      window.setTimeout(resolve, PHOTO_POOL_GAP_MS);
     });
   }
-  if (!photoStarted) {
-    if (photoUrls.length) {
-      startPhotos();
-      return;
-    }
-    window.setTimeout(loadPhotoPool, 60_000);
+  return failed;
+}
+
+function schedulePhotoRefill(jobs, delay) {
+  window.clearTimeout(photoRefillTimer);
+  photoRefillTimer = window.setTimeout(() => {
+    loadPhotoJobs(jobs);
+  }, delay);
+}
+
+async function loadPhotoJobs(jobs) {
+  if (photoPoolBusy || !jobs.length) {
+    return;
+  }
+  photoPoolBusy = true;
+  let failed = [];
+  try {
+    failed = await runPhotoJobs(jobs);
+  } finally {
+    photoPoolBusy = false;
+    photoPoolAt = Date.now();
+  }
+  if (!photoStarted && photoUrls.length) {
+    startPhotos();
+  }
+  if (failed.length) {
+    schedulePhotoRefill(failed, 60_000);
+    return;
+  }
+  if (!photoUrls.length) {
+    schedulePhotoRefill(photoJobs(WIKI_CATEGORIES, NASA_QUERIES), 60_000);
   }
 }
 
+function maybeRefillPhotos() {
+  if (photoPoolBusy) {
+    return;
+  }
+  if (photoUrls.length >= 12 && photoPoolAt && Date.now() - photoPoolAt < 10 * 60_000) {
+    return;
+  }
+  loadPhotoJobs(photoJobs(WIKI_CATEGORIES, NASA_QUERIES));
+}
+
+function loadPhotoPool() {
+  loadPhotoJobs(photoJobs(WIKI_CATEGORIES, NASA_QUERIES));
+}
+
 loadPhotoPool();
+
+window.addEventListener("online", () => {
+  tickDelay = TICK_MS;
+  statsDelay = STATS_MS;
+  candleDelay = CANDLE_MS;
+  if (staleFor(priceLoop.okAt) > TICK_MS * 5) {
+    restartLoop(priceLoop, tick);
+  }
+  if (staleFor(statsLoop.okAt) > STATS_MS) {
+    restartLoop(statsLoop, loadStats);
+  }
+  if (!photoUrls.length) {
+    loadPhotoPool();
+    return;
+  }
+  if (staleFor(photoLoop.okAt) > PHOTO_RETRY_MS) {
+    photoStarted = true;
+    restartLoop(photoLoop, advancePhoto);
+  }
+});
+
+const TAP_GAP_MS = 600;
+const TAP_COUNT = 5;
+let tapTimes = [];
+let activePointer = -1;
+const ignoredPointers = new Set();
+
+function noteScreenTap(times, now) {
+  const last = times.length ? times[times.length - 1] : 0;
+  const next = last && now - last > TAP_GAP_MS ? [] : times.slice();
+  next.push(now);
+  if (next.length >= TAP_COUNT) {
+    return { times: [], reload: true };
+  }
+  return { times: next, reload: false };
+}
+
+window.addEventListener("pointerdown", (event) => {
+  if (activePointer !== -1 || (event.pointerType === "mouse" && event.button !== 0)) {
+    ignoredPointers.add(event.pointerId);
+    return;
+  }
+  activePointer = event.pointerId;
+});
+
+window.addEventListener("pointerup", (event) => {
+  if (ignoredPointers.has(event.pointerId)) {
+    ignoredPointers.delete(event.pointerId);
+    return;
+  }
+  if (event.pointerId !== activePointer) {
+    return;
+  }
+  activePointer = -1;
+  const now = Date.now();
+  const tap = noteScreenTap(tapTimes, now);
+  tapTimes = tap.times;
+  if (tap.reload) {
+    reloadPage(`tap-${now}`);
+  }
+});
+
+window.addEventListener("pointercancel", (event) => {
+  ignoredPointers.delete(event.pointerId);
+  if (event.pointerId === activePointer) {
+    activePointer = -1;
+  }
+});
 
 const GLOW_ENABLED = false;
 const glow = document.getElementById("glow");
