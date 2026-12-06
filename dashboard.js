@@ -5,16 +5,22 @@ const WEATHER_URL =
   "https://api.open-meteo.com/v1/forecast?latitude=28.03&longitude=-80.59&current=temperature_2m,weather_code&daily=sunrise,sunset&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=1";
 
 // Coinbase public REST allows 10 requests/second per IP. The PC and the Pi
-// share that budget, and the ticker response is cached for about 1 second.
-// Polling it every 250ms ran for hours, then one stalled socket never
-// resolved and the price froze. Once a second still feels live. The 24-hour
-// open is one stats request every 10 seconds. The day line is one 5-minute
-// candle request per minute. Every fetch times out, and the next poll is
-// always scheduled.
+// share that budget, and the ticker response is cached for about 1 second,
+// so the price polls once a second. The 24-hour open is one stats request
+// every 10 seconds. The day line is one 5-minute candle request per minute.
+// A timer settles each request even if the browser never rejects a stalled
+// fetch. A separate watchdog restarts a stale poll and reloads the page.
 const TICK_MS = 1_000;
 const STATS_MS = 10_000;
 const CANDLE_MS = 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
+const PRICE_STALE_MS = 60_000;
+const PRICE_RELOAD_MS = 3 * 60_000;
+const CANDLE_STALE_MS = 3 * 60_000;
+const WEATHER_STALE_MS = 25 * 60_000;
+const WATCH_MS = 15_000;
+const VERSION_MS = 3 * 60_000;
+const RELOAD_COOLDOWN_MS = 15 * 60_000;
 const TICK_BACKOFF_MAX_MS = 10_000;
 const STATS_BACKOFF_MAX_MS = 5 * 60_000;
 const CANDLE_BACKOFF_MAX_MS = 5 * 60_000;
@@ -112,15 +118,81 @@ let candleDelay = CANDLE_MS;
 let latest = null;
 let open = null;
 let dayCloses = [];
+const startedAt = Date.now();
+let originReachable = false;
+let originCheckedAt = 0;
+let versionCheckBusy = false;
+let lastStaleReload = 0;
 
-function fetchWithTimeout(url, timeoutMs) {
+function makeLoop() {
+  return {
+    gen: 0,
+    abort: new AbortController(),
+    okAt: 0,
+    lastRestart: 0,
+  };
+}
+
+const priceLoop = makeLoop();
+const statsLoop = makeLoop();
+const weatherLoop = makeLoop();
+const candleLoop = makeLoop();
+
+function fetchWithTimeout(url, timeoutMs, parentSignal) {
   const limit = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    return fetch(url, { cache: "no-store", signal: AbortSignal.timeout(limit) });
-  }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), limit);
-  return fetch(url, { cache: "no-store", signal: controller.signal }).finally(() => {
+  const onParent = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener("abort", onParent);
+    }
+  }
+  const request = fetch(url, { cache: "no-store", signal: controller.signal });
+  let timer = 0;
+  const timeout = new Promise((_, reject) => {
+    timer = window.setTimeout(() => {
+      controller.abort();
+      reject(new Error("timeout"));
+    }, limit);
+  });
+  const stopped = new Promise((_, reject) => {
+    if (!parentSignal) {
+      return;
+    }
+    if (parentSignal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    parentSignal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
+  request.catch(() => {});
+  timeout.catch(() => {});
+  stopped.catch(() => {});
+  return Promise.race([request, timeout, stopped]).finally(() => {
+    window.clearTimeout(timer);
+    if (parentSignal) {
+      parentSignal.removeEventListener("abort", onParent);
+    }
+  });
+}
+
+function readBody(response, timeoutMs) {
+  const limit = timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
+  let timer = 0;
+  const incoming = response.json();
+  const timeout = new Promise((_, reject) => {
+    timer = window.setTimeout(() => {
+      if (response.body && typeof response.body.cancel === "function") {
+        response.body.cancel().catch(() => {});
+      }
+      reject(new Error("body"));
+    }, limit);
+  });
+  incoming.catch(() => {});
+  timeout.catch(() => {});
+  return Promise.race([incoming, timeout]).finally(() => {
     window.clearTimeout(timer);
   });
 }
@@ -234,19 +306,22 @@ function paintSun(el, value) {
 }
 
 async function tick() {
+  const loop = priceLoop;
+  const gen = loop.gen;
   let response = null;
   try {
-    response = await fetchWithTimeout(TICKER_URL, FETCH_TIMEOUT_MS);
+    response = await fetchWithTimeout(TICKER_URL, FETCH_TIMEOUT_MS, loop.abort.signal);
     if (!response.ok) {
       tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
     } else {
-      const data = await response.json();
+      const data = await readBody(response, FETCH_TIMEOUT_MS);
       const amount = Number(data.price);
       if (!Number.isFinite(amount)) {
         throw new Error("price");
       }
       latest = amount;
       priceEl.textContent = formatThousands(amount);
+      loop.okAt = Date.now();
       tickDelay = TICK_MS;
       renderChange();
       try {
@@ -258,41 +333,50 @@ async function tick() {
   } catch {
     tickDelay = nextDelay(tickDelay, TICK_MS, TICK_BACKOFF_MAX_MS, response);
   } finally {
-    window.setTimeout(tick, tickDelay);
+    if (gen === loop.gen) {
+      window.setTimeout(tick, tickDelay);
+    }
   }
 }
 
 async function loadStats() {
+  const loop = statsLoop;
+  const gen = loop.gen;
   let response = null;
   try {
-    response = await fetchWithTimeout(STATS_URL, FETCH_TIMEOUT_MS);
+    response = await fetchWithTimeout(STATS_URL, FETCH_TIMEOUT_MS, loop.abort.signal);
     if (!response.ok) {
       statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
     } else {
-      const data = await response.json();
+      const data = await readBody(response, FETCH_TIMEOUT_MS);
       const amount = Number(data.open);
       if (!Number.isFinite(amount)) {
         throw new Error("open");
       }
       open = amount;
+      loop.okAt = Date.now();
       statsDelay = STATS_MS;
       renderChange();
     }
   } catch {
     statsDelay = nextDelay(statsDelay, STATS_MS, STATS_BACKOFF_MAX_MS, response);
   } finally {
-    window.setTimeout(loadStats, statsDelay);
+    if (gen === loop.gen) {
+      window.setTimeout(loadStats, statsDelay);
+    }
   }
 }
 
 async function loadWeather() {
+  const loop = weatherLoop;
+  const gen = loop.gen;
   let response = null;
   try {
-    response = await fetchWithTimeout(WEATHER_URL, FETCH_TIMEOUT_MS);
+    response = await fetchWithTimeout(WEATHER_URL, FETCH_TIMEOUT_MS, loop.abort.signal);
     if (!response.ok) {
       weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
     } else {
-      const data = await response.json();
+      const data = await readBody(response, FETCH_TIMEOUT_MS);
       const current = data.current || {};
       const daily = data.daily || {};
       const temp = Number(current.temperature_2m);
@@ -308,12 +392,15 @@ async function loadWeather() {
       showIcon(kind);
       paintSun(sunriseEl, sunrise);
       paintSun(sunsetEl, sunset);
+      loop.okAt = Date.now();
       weatherDelay = WEATHER_MS;
     }
   } catch {
     weatherDelay = nextDelay(weatherDelay, WEATHER_MS, WEATHER_BACKOFF_MAX_MS, response);
   } finally {
-    window.setTimeout(loadWeather, weatherDelay);
+    if (gen === loop.gen) {
+      window.setTimeout(loadWeather, weatherDelay);
+    }
   }
 }
 
@@ -365,16 +452,18 @@ function drawDay() {
 }
 
 async function loadCandles() {
+  const loop = candleLoop;
+  const gen = loop.gen;
   let response = null;
   try {
     const end = new Date();
     const start = new Date(end.getTime() - DAY_MS);
     const url = `${CANDLES_URL}?granularity=${CANDLE_GRANULARITY}&start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
-    response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
+    response = await fetchWithTimeout(url, FETCH_TIMEOUT_MS, loop.abort.signal);
     if (!response.ok) {
       candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
     } else {
-      const rows = await response.json();
+      const rows = await readBody(response, FETCH_TIMEOUT_MS);
       if (!Array.isArray(rows) || rows.length === 0) {
         throw new Error("candles");
       }
@@ -393,22 +482,199 @@ async function loadCandles() {
       }
       closes.sort((a, b) => a.t - b.t);
       dayCloses = closes;
+      loop.okAt = Date.now();
       candleDelay = CANDLE_MS;
       drawDay();
     }
   } catch {
     candleDelay = nextDelay(candleDelay, CANDLE_MS, CANDLE_BACKOFF_MAX_MS, response);
   } finally {
-    window.setTimeout(loadCandles, candleDelay);
+    if (gen === loop.gen) {
+      window.setTimeout(loadCandles, candleDelay);
+    }
   }
 }
 
 window.addEventListener("resize", drawDay);
 
+function staleFor(okAt) {
+  return Date.now() - (okAt || startedAt);
+}
+
+function restartLoop(loop, start) {
+  loop.gen += 1;
+  loop.abort.abort();
+  loop.abort = new AbortController();
+  loop.lastRestart = Date.now();
+  start();
+}
+
+function kick(loop, staleMs, resetDelay, start) {
+  if (staleFor(loop.okAt) < staleMs) {
+    return;
+  }
+  if (Date.now() - loop.lastRestart < staleMs) {
+    return;
+  }
+  resetDelay();
+  restartLoop(loop, start);
+}
+
+function pageVersion() {
+  const meta = document.querySelector('meta[name="artpi-version"]');
+  return meta ? meta.getAttribute("content") || "" : "";
+}
+
+function devPreview() {
+  const host = location.hostname;
+  const version = pageVersion();
+  return host === "127.0.0.1" || host === "localhost" || host === "" || version === "__ARTPI_VERSION__" || version === "";
+}
+
+function stored(key) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function store(key, value) {
+  try {
+    sessionStorage.setItem(key, value);
+  } catch {
+    // A blocked storage write still leaves the in-memory cooldown.
+  }
+}
+
+function reloadPage(stamp) {
+  const url = new URL(location.href);
+  url.searchParams.set("v", stamp);
+  location.replace(url.href);
+}
+
+function reloadStale() {
+  if (devPreview() || !originReachable || Date.now() - originCheckedAt > VERSION_MS + 30_000) {
+    return;
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return;
+  }
+  const remembered = Number(stored("artpi-stale-at") || 0);
+  const previous = Math.max(lastStaleReload, remembered);
+  if (Date.now() - previous < RELOAD_COOLDOWN_MS) {
+    return;
+  }
+  lastStaleReload = Date.now();
+  store("artpi-stale-at", String(lastStaleReload));
+  reloadPage(`fresh-${lastStaleReload}`);
+}
+
+function reloadForVersion(sha) {
+  if (sha === pageVersion()) {
+    return;
+  }
+  const seen = stored("artpi-saw-version");
+  const seenAt = Number(stored("artpi-version-at") || 0);
+  if (seen === sha && Date.now() - seenAt < RELOAD_COOLDOWN_MS) {
+    return;
+  }
+  store("artpi-saw-version", sha);
+  store("artpi-version-at", String(Date.now()));
+  reloadPage(sha);
+}
+
+function versionUrl() {
+  const url = new URL("version.txt", location.href);
+  url.searchParams.set("t", String(Date.now()));
+  return url.href;
+}
+
+function checkVersion() {
+  if (devPreview()) {
+    return;
+  }
+  if (versionCheckBusy) {
+    window.setTimeout(checkVersion, VERSION_MS);
+    return;
+  }
+  versionCheckBusy = true;
+  const failTimer = window.setTimeout(() => {
+    versionCheckBusy = false;
+    originReachable = false;
+  }, FETCH_TIMEOUT_MS + 2_000);
+  fetchWithTimeout(versionUrl(), FETCH_TIMEOUT_MS)
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error("version");
+      }
+      return readBodyText(response);
+    })
+    .then((text) => {
+      window.clearTimeout(failTimer);
+      const sha = String(text || "").trim();
+      originReachable = /^[0-9a-f]{40}$/.test(sha);
+      originCheckedAt = Date.now();
+      if (originReachable) {
+        reloadForVersion(sha);
+      }
+    })
+    .catch(() => {
+      window.clearTimeout(failTimer);
+      originReachable = false;
+    })
+    .finally(() => {
+      versionCheckBusy = false;
+    });
+  window.setTimeout(checkVersion, VERSION_MS);
+}
+
+function readBodyText(response) {
+  let timer = 0;
+  const incoming = response.text();
+  const timeout = new Promise((_, reject) => {
+    timer = window.setTimeout(() => {
+      if (response.body && typeof response.body.cancel === "function") {
+        response.body.cancel().catch(() => {});
+      }
+      reject(new Error("body"));
+    }, FETCH_TIMEOUT_MS);
+  });
+  incoming.catch(() => {});
+  timeout.catch(() => {});
+  return Promise.race([incoming, timeout]).finally(() => {
+    window.clearTimeout(timer);
+  });
+}
+
+function watchFreshness() {
+  try {
+    kick(priceLoop, PRICE_STALE_MS, () => {
+      tickDelay = TICK_MS;
+    }, tick);
+    kick(statsLoop, PRICE_STALE_MS, () => {
+      statsDelay = STATS_MS;
+    }, loadStats);
+    kick(candleLoop, CANDLE_STALE_MS, () => {
+      candleDelay = CANDLE_MS;
+    }, loadCandles);
+    kick(weatherLoop, WEATHER_STALE_MS, () => {
+      weatherDelay = WEATHER_MS;
+    }, loadWeather);
+    if (staleFor(priceLoop.okAt) > PRICE_RELOAD_MS || staleFor(candleLoop.okAt) > CANDLE_STALE_MS * 2 || staleFor(weatherLoop.okAt) > WEATHER_STALE_MS + WEATHER_MS) {
+      reloadStale();
+    }
+  } finally {
+    window.setTimeout(watchFreshness, WATCH_MS);
+  }
+}
+
 tick();
 loadStats();
 loadWeather();
 loadCandles();
+watchFreshness();
+window.setTimeout(checkVersion, 20_000);
 
 const MOON_EPOCH = 2451550.09766;
 const MOON_MONTH = 29.530588861;
@@ -774,7 +1040,7 @@ async function fetchWikiCategory(name) {
   if (!response.ok) {
     return [];
   }
-  const data = await response.json();
+  const data = await readBody(response, FETCH_TIMEOUT_MS);
   const pages = data.query && data.query.pages ? Object.values(data.query.pages) : [];
   const found = [];
   for (let i = 0; i < pages.length; i += 1) {
@@ -828,7 +1094,7 @@ async function fetchNasaQuery(query) {
   if (!response.ok) {
     return [];
   }
-  const data = await response.json();
+  const data = await readBody(response, FETCH_TIMEOUT_MS);
   const items = data.collection && Array.isArray(data.collection.items) ? data.collection.items : [];
   const found = [];
   for (let i = 0; i < items.length; i += 1) {
